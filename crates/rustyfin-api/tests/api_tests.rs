@@ -53498,6 +53498,40 @@ async fn r3items_ids_list_collections_and_playlists_with_media() {
 }
 
 #[tokio::test]
+async fn mixed_ids_filter_extras_before_counting_and_paging() {
+    let state = test_state().await;
+    let (_, ids) = r3items_movies(&state).await;
+    rustyfin_db::repo_extras::set_extra(
+        &state.db,
+        &ids[3].to_string(),
+        &ids[0].to_string(),
+        "Trailer",
+        "Trailer",
+        "Preview",
+    )
+    .await
+    .unwrap();
+    let (admin, _) = admin_session(&state).await;
+    let app = app(state);
+    let set = r3items_container(&app, &admin, false, "Set", &[ids[0]]).await;
+    let list = r3items_container(&app, &admin, true, "List", &[ids[1]]).await;
+    let uri = format!("/Items?Ids={list},{set},{},{}", ids[0], ids[1]);
+    for (filter, expected) in [
+        ("HasTrailer=true", vec!["Set", "Alpha"]),
+        ("HasTrailer=false", vec!["List", "Bravo"]),
+        ("HasTrailer=true&Limit=1", vec!["Set"]),
+        ("HasTrailer=false&StartIndex=1&Limit=1", vec!["Bravo"]),
+        ("HasTrailer=true&HasThemeVideo=false", vec!["Set", "Alpha"]),
+    ] {
+        let (names, total) = r3items_names(&app, &format!("{uri}&{filter}"), &admin).await;
+        assert_eq!(names, expected, "{filter}");
+        assert_eq!(total, 2, "{filter}");
+    }
+    let (names, total) = r3items_names(&app, &format!("{uri}&HasThemeSong=true"), &admin).await;
+    assert_eq!((names, total), (vec![], 0));
+}
+
+#[tokio::test]
 async fn r3items_ids_narrow_collection_and_playlist_listings() {
     let state = test_state().await;
     let (_, ids) = r3items_movies(&state).await;

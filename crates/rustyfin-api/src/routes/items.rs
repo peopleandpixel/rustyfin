@@ -2562,35 +2562,55 @@ fn parse_ids(value: Option<&str>) -> Vec<Uuid> {
         .collect()
 }
 
-/// Jellyfin's `Ids` and `ExcludeItemIds` on an item list.
+/// Apply the same ID and extras restrictions to SQL results and separately loaded containers.
 struct IdsFilter {
-    /// The ids asked for, in order; none filters nothing.
     requested: Vec<Uuid>,
-    wanted: std::collections::HashSet<Uuid>,
-    excluded: Vec<Uuid>,
-    /// More than one id and no SortBy: the answer keeps the order of Ids, as Jellyfin's
-    /// `Folder.SortItemsByRequest` does.
+    // None accepts every ID. An empty intersection accepts none.
+    wanted: Option<std::collections::HashSet<Uuid>>,
+    excluded: std::collections::HashSet<Uuid>,
     in_request_order: bool,
 }
 
 impl IdsFilter {
-    fn new(query: &ItemsQuery) -> Self {
+    async fn new(pool: &SqlitePool, query: &ItemsQuery) -> Result<Self, ApiError> {
         let requested = parse_ids(query.ids());
-        Self {
-            wanted: requested.iter().copied().collect(),
-            excluded: parse_ids(query.exclude_item_ids()),
+        let mut wanted: Option<std::collections::HashSet<_>> =
+            (!requested.is_empty()).then(|| requested.iter().copied().collect());
+        let mut excluded: std::collections::HashSet<_> =
+            parse_ids(query.exclude_item_ids()).into_iter().collect();
+        for (has, types) in [
+            (query.has_trailer(), &["Trailer"][..]),
+            (query.has_special_feature(), &SPECIAL_FEATURE_TYPES[1..]),
+            (query.has_theme_song(), &["ThemeSong"][..]),
+            (query.has_theme_video(), &["ThemeVideo"][..]),
+        ] {
+            let Some(has) = has else { continue };
+            let owners = rustyfin_db::repo_extras::owners_with_extras(pool, types).await?;
+            let ids = owners.iter().filter_map(|id| Uuid::parse_str(id).ok());
+            if !has {
+                excluded.extend(ids);
+            } else if let Some(kept) = &mut wanted {
+                let matches: std::collections::HashSet<_> = ids.collect();
+                kept.retain(|id| matches.contains(id));
+            } else {
+                wanted = Some(ids.collect());
+            }
+        }
+        Ok(Self {
+            wanted,
+            excluded,
             in_request_order: requested.len() > 1
                 && query.sort_by().is_none_or(|s| s.trim().is_empty()),
             requested,
-        }
+        })
     }
 
     fn is_empty(&self) -> bool {
-        self.requested.is_empty() && self.excluded.is_empty()
+        self.wanted.is_none() && self.excluded.is_empty()
     }
 
     fn keeps(&self, id: Uuid) -> bool {
-        (self.wanted.is_empty() || self.wanted.contains(&id)) && !self.excluded.contains(&id)
+        self.wanted.as_ref().is_none_or(|ids| ids.contains(&id)) && !self.excluded.contains(&id)
     }
 
     /// The items of a whole list that the filter keeps, in the order of Ids when it asks for
@@ -2881,21 +2901,6 @@ fn adjacent_items(items: Vec<MediaItem>, id: Uuid) -> Vec<MediaItem> {
 }
 
 /// The ids of `kept` (all items when `None`) that are also in `ids`.
-/// The hidden items' filter (`HiddenItems::json`: `{"h": [ids], "l": [libraries]}`) that also hides `ids`.
-fn hide_also(hidden: Option<String>, ids: Vec<String>) -> Option<String> {
-    if ids.is_empty() {
-        return hidden;
-    }
-    let mut filter = hidden
-        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    let mut all: Vec<Value> = filter["h"].as_array().cloned().unwrap_or_default();
-    all.extend(ids.into_iter().map(Value::String));
-    filter["h"] = Value::Array(all);
-    Some(filter.to_string())
-}
-
 fn narrow_ids(kept: Option<Vec<String>>, ids: Vec<String>) -> Vec<String> {
     match kept {
         Some(kept) => {
@@ -2958,7 +2963,7 @@ async fn get_items(
 
     let start_index = query.start_index();
     let limit = query.limit();
-    let by_id = IdsFilter::new(&query);
+    let by_id = IdsFilter::new(&state.db_ro, &query).await?;
     // With Ids or ExcludeItemIds, a whole listing is fetched, narrowed, ordered, then paged.
     let (list_start, list_limit) = if by_id.is_empty() {
         (start_index as usize, limit as usize)
@@ -3091,36 +3096,14 @@ async fn get_items(
                 .await);
     // The other conditions join the list's own SQL, beside the parental limits and the count.
     let extra = rustyfin_db::repo_item_filter::filter_sql(&state.db_ro, &conditions).await?;
-    // Ids keeps only the listed items (Jellyfin's `InternalItemsQuery.ItemIds`); ids of no item
-    // are skipped, and an empty list filters nothing, as in Jellyfin.
-    if !by_id.requested.is_empty() {
-        let ids = by_id.requested.iter().map(Uuid::to_string).collect();
-        item_ids = Some(narrow_ids(item_ids, ids));
-    }
-    // HasTrailer, HasSpecialFeature, HasThemeSong and HasThemeVideo, as in Jellyfin 12.4: an item matches
-    // when it or an item inside it has that kind of extra (`owners_with_extras`). A special feature is any
-    // extra but a trailer, a theme or an `Unknown` one (`extras/`). True keeps the matches; false leaves
-    // them out with the hidden items, so neither reads the ids of the whole library.
-    let mut without: Vec<String> = Vec::new();
-    for (has, types) in [
-        (query.has_trailer(), &["Trailer"][..]),
-        (query.has_special_feature(), &SPECIAL_FEATURE_TYPES[1..]),
-        (query.has_theme_song(), &["ThemeSong"][..]),
-        (query.has_theme_video(), &["ThemeVideo"][..]),
-    ] {
-        if let Some(has) = has {
-            let ids = rustyfin_db::repo_extras::owners_with_extras(&state.db_ro, types).await?;
-            if has {
-                item_ids = Some(narrow_ids(item_ids, ids));
-            } else {
-                without.extend(ids);
-            }
-        }
+    if let Some(wanted) = &by_id.wanted {
+        item_ids = Some(narrow_ids(
+            item_ids,
+            wanted.iter().map(Uuid::to_string).collect(),
+        ));
     }
     let hidden = HiddenItems::for_caller(&state, &claims).await?;
-    // ExcludeItemIds, and the items without the extras asked for, drop items as the caller's
-    // hidden ones are dropped.
-    let hidden_json = hide_also(hidden.json_excluding(&by_id.excluded), without);
+    let hidden_json = hidden.json_excluding(&by_id.excluded);
 
     // With Ids every match is fetched, then merged with the requested collections and
     // playlists, ordered and paged here.

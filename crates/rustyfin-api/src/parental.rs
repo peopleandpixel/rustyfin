@@ -395,7 +395,7 @@ impl HiddenItems {
     }
 
     /// `json`, with the items `excluded` hidden too (a list's ExcludeItemIds).
-    pub fn json_excluding(&self, excluded: &[Uuid]) -> Option<String> {
+    pub fn json_excluding(&self, excluded: &std::collections::HashSet<Uuid>) -> Option<String> {
         if excluded.is_empty() {
             return self.json();
         }
