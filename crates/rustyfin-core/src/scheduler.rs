@@ -1381,17 +1381,26 @@ impl TaskScheduler {
     /// Runs the chapter image task or the trickplay task once, over the libraries that turn it
     /// on. Does nothing when that task is running already.
     async fn run_video_images(&self, id: &str) {
-        let Some(cancel) = self.begin_image_run(id).await else {
-            return;
-        };
-        let start = Utc::now();
+        let scheduler = self.clone();
+        let task = id.to_owned();
+        self.run_stoppable(id, move |cancel| async move {
+            scheduler.generate_video_images(&task, cancel).await
+        })
+        .await;
+    }
+
+    async fn generate_video_images(
+        &self,
+        id: &str,
+        cancel: crate::trickplay::Cancel,
+    ) -> Result<String, String> {
         let progress = self.progress_of(id);
         let data_dir = self.data_dir.as_path();
         // Tiles and chapter images of deleted items and changed files go first
         if let Err(e) = crate::trickplay::sweep_unused_files(&self.db, data_dir).await {
             tracing::warn!(task = id, error = %e, "could not remove unused image files");
         }
-        let result = if id == TASK_TRICKPLAY {
+        if id == TASK_TRICKPLAY {
             match self.libraries_where(|o| o.enable_trickplay).await {
                 Ok(libs) if libs.is_empty() => Ok(no_library_on(id, NO_TRICKPLAY_LIBRARY)),
                 Ok(libs) => crate::trickplay::generate_for_libraries_with_progress(
@@ -1411,27 +1420,7 @@ impl TaskScheduler {
                 .map(|n| format!("Made {n} chapter images")),
                 Err(e) => Err(e),
             }
-        };
-        let (status, message) = match result {
-            Ok(message) if cancel.is_cancelled() => (TaskCompletionStatus::Cancelled, message),
-            Ok(message) => (TaskCompletionStatus::Completed, message),
-            Err(e) => {
-                tracing::warn!(task = id, error = %e, "task failed");
-                (TaskCompletionStatus::Failed, e)
-            }
-        };
-        let end = Utc::now();
-        self.set_task_result(
-            id,
-            TaskResult {
-                status,
-                error_message: Some(message),
-                start_time_utc: start.to_rfc3339(),
-                end_time_utc: end.to_rfc3339(),
-            },
-        )
-        .await;
-        self.end_image_run(id).await;
+        }
     }
 
     /// After a scan of library `library_id` ends, starts the chapter image and trickplay tasks
@@ -2950,6 +2939,31 @@ mod tests {
             .unwrap();
         assert!(off.is_empty(), "{off:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn image_tasks_can_restart_after_a_worker_panics() {
+        let (sched, dir) = r3tasks_scheduler().await;
+        for id in [TASK_TRICKPLAY, TASK_CHAPTER_IMAGES] {
+            assert!(
+                sched
+                    .run_stoppable(id, |_| async { panic!("image worker failed") })
+                    .await
+            );
+            assert_eq!(
+                r3perf_last(&sched, id).await.0,
+                TaskCompletionStatus::Failed
+            );
+            assert_eq!(sched.get_task(id).await.unwrap().state, TaskState::Idle);
+            assert!(!sched.is_listed(id));
+
+            sched.run_video_images(id).await;
+            assert_eq!(
+                r3perf_last(&sched, id).await.0,
+                TaskCompletionStatus::Completed
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
