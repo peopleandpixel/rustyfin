@@ -9,7 +9,7 @@ use rustyfin_core::jellyfin_import::{ImportRequest, ImportStage, JobHandle, exec
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::routes::library::{run_claimed_scan, send_scan_completed};
+use crate::routes::library::run_claimed_scan;
 use crate::state::AppState;
 
 /// The queue file's name in the data dir.
@@ -118,17 +118,11 @@ async fn scan_libraries(state: &AppState, library_ids: &[Uuid], handle: &JobHand
                 let ticket = state.task_scheduler.scans().queue(lib.id);
                 // A run another caller claimed is scanned by that caller; this waits for its end.
                 if ticket.claim_announced() {
-                    let count = match run_claimed_scan(state, &lib, &ticket).await {
-                        Ok(count) => count,
-                        Err(_) => {
-                            tracing::warn!(
-                                "jellyfin import: a library scan failed; importing anyway"
-                            );
-                            0
-                        }
-                    };
-                    ticket.wait_end().await;
-                    send_scan_completed(state, &lib, count);
+                    let (result, end) = run_claimed_scan(state, &lib, ticket).await;
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "jellyfin import: a library scan failed; importing anyway");
+                    }
+                    let _ = end.await;
                 } else {
                     ticket.wait_end().await;
                 }
