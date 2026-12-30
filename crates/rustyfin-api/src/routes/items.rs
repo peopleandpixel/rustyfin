@@ -168,6 +168,37 @@ fn primary_aspect_ratio(
     }
 }
 
+async fn apply_item_images(
+    item: &mut MediaItem,
+    images: &[rustyfin_model::image::ItemImage],
+    data_dir: &std::path::Path,
+    http_client: &reqwest::Client,
+    skip_blurhash: bool,
+) {
+    set_image_tags(item, images);
+    for img in images {
+        if let Some(hash) = &img.blurhash {
+            add_blur_hash(item, img, hash.clone());
+        } else if !skip_blurhash
+            && !img.path.starts_with("http://")
+            && !img.path.starts_with("https://")
+        {
+            let path = data_dir.join(&img.path);
+            if let Ok(Some(hash)) = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                rustyfin_core::image_proxy::compute_blurhash(
+                    path.to_str().unwrap_or(""),
+                    Some(http_client),
+                ),
+            )
+            .await
+            {
+                add_blur_hash(item, img, hash);
+            }
+        }
+    }
+}
+
 /// Adds an image's BlurHash to an item, under its type and tag (Jellyfin's ImageBlurHashes).
 fn add_blur_hash(item: &mut MediaItem, img: &rustyfin_model::image::ItemImage, hash: String) {
     item.image_blur_hashes
@@ -458,31 +489,8 @@ async fn enrich_item(
         studios_future
     );
 
-    // ImageTags from images table
     if let Ok(images) = images_result {
-        set_image_tags(item, &images);
-
-        // ImageBlurHashes: prefer stored values, fall back to on-demand computation
-        for img in images {
-            // Use pre-computed blurhash from the database if available
-            if let Some(ref hash) = img.blurhash {
-                add_blur_hash(item, &img, hash.clone());
-            } else if !img.path.starts_with("http://") && !img.path.starts_with("https://") {
-                // Fall back to on-demand computation for images without stored blurhash
-                let full_path = data_dir.join(&img.path);
-                if let Ok(Some(hash)) = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    rustyfin_core::image_proxy::compute_blurhash(
-                        full_path.to_str().unwrap_or(""),
-                        Some(http_client),
-                    ),
-                )
-                .await
-                {
-                    add_blur_hash(item, &img, hash);
-                }
-            }
-        }
+        apply_item_images(item, &images, data_dir, http_client, false).await;
     }
 
     // OriginalTitle (same as name if not set)
@@ -1311,57 +1319,8 @@ pub(crate) async fn enrich_items_with(
         item.trailer_count = Some(0);
         item.local_trailer_count = Some(0);
 
-        // ImageTags from batch-loaded images
         if let Some(images) = images_map.get(&item.id.to_string()) {
-            let mut tags: std::collections::HashMap<rustyfin_model::image::ImageType, String> =
-                std::collections::HashMap::new();
-            let mut backdrop_tags: Vec<String> = Vec::new();
-            for img in images {
-                let tag = rustyfin_core::image_proxy::image_tag(&img.path, img.stamp);
-                if img.image_type == rustyfin_model::image::ImageType::Backdrop {
-                    backdrop_tags.push(tag.clone());
-                }
-                tags.entry(img.image_type).or_insert_with(|| tag);
-            }
-            item.image_tags = tags;
-            item.backdrop_image_tags = backdrop_tags;
-            item.primary_image_aspect_ratio = images
-                .iter()
-                .find(|img| img.image_type == rustyfin_model::image::ImageType::Primary)
-                .and_then(|img| primary_aspect_ratio(item.media_type, img));
-        }
-
-        // ImageBlurHashes: stored values always (lists paint them at once, as Jellyfin's do); an
-        // image without one is computed on demand only when `skip_blurhash` is false. The image
-        // warmer stores the missing ones in the background.
-        {
-            let images_for_blurhash = images_map
-                .get(&item.id.to_string())
-                .cloned()
-                .unwrap_or_default();
-            for img in images_for_blurhash {
-                // Use pre-computed blurhash from the database if available
-                if let Some(ref hash) = img.blurhash {
-                    add_blur_hash(item, &img, hash.clone());
-                } else if !skip_blurhash
-                    && !img.path.starts_with("http://")
-                    && !img.path.starts_with("https://")
-                {
-                    // Fall back to on-demand computation
-                    let full_path = data_dir.join(&img.path);
-                    if let Ok(Some(hash)) = tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        rustyfin_core::image_proxy::compute_blurhash(
-                            full_path.to_str().unwrap_or(""),
-                            Some(http_client),
-                        ),
-                    )
-                    .await
-                    {
-                        add_blur_hash(item, &img, hash);
-                    }
-                }
-            }
+            apply_item_images(item, images, data_dir, http_client, skip_blurhash).await;
         }
 
         // OriginalTitle
