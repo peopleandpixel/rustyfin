@@ -6,6 +6,7 @@ pub mod dlna;
 pub mod encoding;
 pub mod extras;
 pub mod hwaccel;
+mod image_jobs;
 pub mod image_proxy;
 pub mod image_warmer;
 pub mod jellyfin_import;

@@ -154,77 +154,83 @@ pub async fn extract_for_libraries_with_progress(
     cancel: &Cancel,
     progress: &crate::task_progress::TaskProgress,
 ) -> Result<u32, String> {
-    let mut made = 0;
     let total = rustyfin_db::repo_chapter::items_missing_chapter_images(pool, library_ids, -1)
         .await
         .map_err(|e| format!("could not list videos: {e}"))?
         .len();
-    let mut done = 0usize;
-    progress.report_count(0, total);
-    let jobs = crate::trickplay::image_jobs();
-    let mut running = tokio::task::JoinSet::new();
-    let mut failed: Option<String> = None;
-    // Collects one finished video: its count, or the first error.
-    let finish = |result: Result<Result<u32, String>, tokio::task::JoinError>,
-                  made: &mut u32,
-                  done: &mut usize,
-                  failed: &mut Option<String>| {
-        *done += 1;
-        // Videos added during the run can take it past the total counted at the start
-        progress.report_count((*done).min(total), total);
-        match result {
-            Ok(Ok(n)) => *made += n,
-            Ok(Err(e)) => {
-                failed.get_or_insert(e);
-            }
-            Err(e) => {
-                failed.get_or_insert(format!("a chapter image job failed: {e}"));
-            }
-        }
+    let mut source = Chapters {
+        pool,
+        data_dir,
+        library_ids,
+        cancel,
+        batch: Default::default(),
     };
-    'videos: loop {
-        let batch = rustyfin_db::repo_chapter::items_missing_chapter_images(pool, library_ids, 20)
-            .await
-            .map_err(|e| format!("could not list videos: {e}"))?;
-        if batch.is_empty() {
-            break;
-        }
-        for (item_id, path) in batch {
-            while running.len() >= jobs {
-                if let Some(result) = running.join_next().await {
-                    finish(result, &mut made, &mut done, &mut failed);
-                }
-            }
-            if cancel.is_cancelled() || failed.is_some() {
-                break 'videos;
-            }
-            let (pool, data_dir, cancel) = (pool.clone(), data_dir.to_path_buf(), cancel.clone());
-            running.spawn(async move {
-                let made = extract_for_item(&pool, &data_dir, item_id, &path, &cancel).await;
-                if let Err(e) = &made {
-                    warn!(item = %item_id, error = %e, "could not make chapter images");
-                }
-                made
-            });
-        }
-        // Every chapter of a finished video is marked, made or failed, so the next batch moves on.
-        while let Some(result) = running.join_next().await {
-            finish(result, &mut made, &mut done, &mut failed);
-        }
-        if cancel.is_cancelled() || failed.is_some() {
-            break;
-        }
-    }
-    while let Some(result) = running.join_next().await {
-        finish(result, &mut made, &mut done, &mut failed);
-    }
-    if let Some(e) = failed {
-        return Err(e);
-    }
+    let made = crate::image_jobs::run(
+        cancel,
+        progress,
+        (0, total),
+        crate::trickplay::image_jobs(),
+        &mut source,
+    )
+    .await?;
     if made > 0 {
         info!(images = made, "made chapter images");
     }
     Ok(made)
+}
+
+struct Chapters<'a> {
+    pool: &'a SqlitePool,
+    data_dir: &'a Path,
+    library_ids: &'a [String],
+    cancel: &'a Cancel,
+    batch: std::collections::VecDeque<(Uuid, String)>,
+}
+
+impl crate::image_jobs::Source for Chapters<'_> {
+    type Video = Uuid;
+    type Output = u32;
+
+    async fn next(
+        &mut self,
+        active: &crate::image_jobs::Active<Uuid>,
+    ) -> Result<Option<crate::image_jobs::Job<Uuid, u32>>, String> {
+        let batch = &mut self.batch;
+        // Wait for this batch to mark its chapters before querying the next one.
+        if batch.is_empty() && active.is_empty() {
+            batch.extend(
+                rustyfin_db::repo_chapter::items_missing_chapter_images(
+                    self.pool,
+                    self.library_ids,
+                    20,
+                )
+                .await
+                .map_err(|e| format!("could not list videos: {e}"))?,
+            );
+        }
+        let Some((item_id, path)) = batch.pop_front() else {
+            return Ok(None);
+        };
+        let (pool, data_dir, cancel) = (
+            self.pool.clone(),
+            self.data_dir.to_path_buf(),
+            self.cancel.clone(),
+        );
+        Ok(Some(crate::image_jobs::Job {
+            video: item_id,
+            counted: false,
+            work: Box::pin(async move {
+                extract_for_item(&pool, &data_dir, item_id, &path, &cancel).await
+            }),
+        }))
+    }
+
+    async fn finish(&mut self, item_id: Uuid, result: Result<u32, String>) -> Result<u32, String> {
+        if let Err(e) = &result {
+            warn!(item = %item_id, error = %e, "could not make chapter images");
+        }
+        result
+    }
 }
 
 /// Reads the chapters of the videos on the re-read list, one at a time, and takes each off the

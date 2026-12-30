@@ -1726,12 +1726,6 @@ pub async fn generate_for_libraries_with_progress(
     cancel: &Cancel,
     progress: &crate::task_progress::TaskProgress,
 ) -> Result<u32, String> {
-    use rustyfin_db::repo_trickplay::{
-        clear_failure, get_failure, record_failure, set_image_version,
-    };
-    // Videos this run won't try (again): failed now, or before on the same file
-    let mut failed: Vec<Uuid> = Vec::new();
-    let mut made = 0u32;
     // Every video the task covers, and those already done: with a tile set, or a failure on
     // record. A video with a failure is counted done here, so it isn't counted again when it
     // is skipped or tried again. The bar so starts where the last run left it.
@@ -1742,58 +1736,75 @@ pub async fn generate_for_libraries_with_progress(
             .await
             .map_err(|e| format!("could not count videos: {e}"))?;
     let total = usize::try_from(total).unwrap_or(usize::MAX);
-    let mut done = usize::try_from(done).unwrap_or(usize::MAX).min(total);
-    progress.report_count(done, total);
-    let db = |e: sqlx::Error| format!("could not record a failure: {e}");
-    let mut queue = std::collections::VecDeque::new();
-    // Up to `image_jobs` videos at once; each task's id maps to its video, path and file version
-    let mut running = JoinSet::new();
-    let mut started = std::collections::HashMap::new();
-    // After an error no more videos start, and the running ones end before it is returned, so
-    // none is stopped while it swaps its tile set in
-    let mut error: Option<String> = None;
-    loop {
-        while error.is_none() && running.len() < image_jobs() && !cancel.is_cancelled() {
-            let next = async {
-                if queue.is_empty() {
-                    // The videos being made have no tile set yet, so they are skipped like
-                    // failures
-                    let skip: Vec<Uuid> = failed
-                        .iter()
-                        .chain(started.values().map(|(id, _, _, _)| id))
-                        .copied()
-                        .collect();
-                    queue.extend(
-                        rustyfin_db::repo_trickplay::items_missing_trickplay(
-                            pool,
-                            library_ids,
-                            WIDTH,
-                            &skip,
-                            20,
-                        )
-                        .await
-                        .map_err(|e| format!("could not list videos: {e}"))?,
-                    );
-                }
-                let Some((item_id, path, _runtime)) = queue.pop_front() else {
-                    return Ok(None);
-                };
-                let version = file_version(&path).await;
-                let failure = get_failure(pool, item_id, FAILURE_KIND).await.map_err(db)?;
-                Ok::<_, String>(Some((item_id, path, version, failure)))
+    let done = usize::try_from(done).unwrap_or(usize::MAX).min(total);
+    let mut source = Tiles {
+        pool,
+        data_dir,
+        library_ids,
+        cancel,
+        decoding,
+        queue: Default::default(),
+        failed: Vec::new(),
+    };
+    crate::image_jobs::run(cancel, progress, (done, total), image_jobs(), &mut source).await
+}
+
+struct Tiles<'a> {
+    pool: &'a SqlitePool,
+    data_dir: &'a Path,
+    library_ids: &'a [String],
+    cancel: &'a Cancel,
+    decoding: TileDecoding,
+    queue: std::collections::VecDeque<(Uuid, String, i64)>,
+    failed: Vec<Uuid>,
+}
+
+impl crate::image_jobs::Source for Tiles<'_> {
+    type Video = (Uuid, String, (i64, i64));
+    type Output = TrickplayInfo;
+
+    async fn next(
+        &mut self,
+        started: &crate::image_jobs::Active<Self::Video>,
+    ) -> Result<Option<crate::image_jobs::Job<Self::Video, TrickplayInfo>>, String> {
+        use rustyfin_db::repo_trickplay::get_failure;
+        let (pool, data_dir, library_ids, cancel) =
+            (self.pool, self.data_dir, self.library_ids, self.cancel);
+        let (failed, queue) = (&mut self.failed, &mut self.queue);
+        loop {
+            if queue.is_empty() {
+                // The videos being made have no tile set yet, so they are skipped like
+                // failures
+                let skip: Vec<Uuid> = failed
+                    .iter()
+                    .chain(started.videos().map(|(id, _, _)| id))
+                    .copied()
+                    .collect();
+                queue.extend(
+                    rustyfin_db::repo_trickplay::items_missing_trickplay(
+                        pool,
+                        library_ids,
+                        WIDTH,
+                        &skip,
+                        20,
+                    )
+                    .await
+                    .map_err(|e| format!("could not list videos: {e}"))?,
+                );
             }
-            .await;
-            let (item_id, path, version, failure) = match next {
-                Ok(Some(next)) => next,
-                Ok(None) => break,
-                Err(e) => {
-                    error = Some(e);
-                    break;
-                }
+            let Some((item_id, path, _runtime)) = queue.pop_front() else {
+                return Ok(None);
             };
+            let version = file_version(&path).await;
+            let failure = get_failure(pool, item_id, FAILURE_KIND)
+                .await
+                .map_err(|e| format!("could not read a failure: {e}"))?;
             // Counted done at the start
             if failure == Some(version) {
                 failed.push(item_id);
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
                 continue;
             }
             let counted = failure.is_some();
@@ -1807,77 +1818,76 @@ pub async fn generate_for_libraries_with_progress(
                 if failure.is_some() {
                     TileDecoding::default()
                 } else {
-                    decoding.clone()
+                    self.decoding.clone()
                 },
             );
-            let task = running.spawn(async move {
-                generate(&pool, &data_dir, item_id, &file, &decoding, &cancel).await
-            });
-            started.insert(task.id(), (item_id, path, version, counted));
-        }
-        let Some(joined) = running.join_next_with_id().await else {
-            break;
-        };
-        let (result, task) = match joined {
-            Ok((task, result)) => (result, task),
-            Err(e) => (Err(format!("the tile task failed: {e}")), e.id()),
-        };
-        let Some((item_id, path, version, counted)) = started.remove(&task) else {
-            continue;
-        };
-        // Videos added during the run can take it past the total counted at the start
-        if !counted {
-            done += 1;
-            progress.report_count(done.min(total), total);
-        }
-        let recorded = async {
-            match result {
-                Ok(set) => {
-                    made += 1;
-                    retry_busy_until("clearing a trickplay failure", || cancel.cancelled(), || {
-                        clear_failure(pool, item_id, FAILURE_KIND)
-                    })
-                    .await
-                    .map_err(db)?;
-                    retry_busy_until("storing a trickplay file version", || cancel.cancelled(), || {
-                        set_image_version(pool, item_id, Some(version))
-                    })
-                    .await
-                    .map_err(db)?;
-                    info!(item = %item_id, thumbnails = set.thumbnail_count, "made trickplay tiles");
-                }
-                // The other running videos are stopped too, and end up here
-                Err(_) if cancel.is_cancelled() => {}
-                // Not the video's fault: nothing is recorded, so it is tried once ffmpeg is newer
-                Err(e) if e.starts_with(FFMPEG_TOO_OLD) => return Err(e),
-                // Not the video's fault either: nothing is recorded, so the next run tries again
-                Err(e) if e.starts_with(SAVE_FAILED) => {
-                    warn!(item = %item_id, path = %path, error = %e, "could not make trickplay tiles");
-                    failed.push(item_id);
-                }
-                Err(e) => {
-                    warn!(item = %item_id, path = %path, error = %e, "could not make trickplay tiles");
-                    retry_busy_until("recording a trickplay failure", || cancel.cancelled(), || {
-                        record_failure(pool, item_id, FAILURE_KIND, version)
-                    })
-                    .await
-                    .map_err(db)?;
-                    retry_busy_until("storing a trickplay file version", || cancel.cancelled(), || {
-                        set_image_version(pool, item_id, Some(version))
-                    })
-                    .await
-                    .map_err(db)?;
-                    failed.push(item_id);
-                }
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(e) = recorded {
-            error.get_or_insert(e);
+            return Ok(Some(crate::image_jobs::Job {
+                video: (item_id, path, version),
+                counted,
+                work: Box::pin(async move {
+                    generate(&pool, &data_dir, item_id, &file, &decoding, &cancel).await
+                }),
+            }));
         }
     }
-    error.map_or(Ok(made), Err)
+
+    async fn finish(
+        &mut self,
+        (item_id, path, version): Self::Video,
+        result: Result<TrickplayInfo, String>,
+    ) -> Result<u32, String> {
+        use rustyfin_db::repo_trickplay::{clear_failure, record_failure, set_image_version};
+        let (pool, cancel, failed) = (self.pool, self.cancel, &mut self.failed);
+        let db = |e: sqlx::Error| format!("could not record a failure: {e}");
+        match result {
+            Ok(set) => {
+                retry_busy_until(
+                    "clearing a trickplay failure",
+                    || cancel.cancelled(),
+                    || clear_failure(pool, item_id, FAILURE_KIND),
+                )
+                .await
+                .map_err(db)?;
+                retry_busy_until(
+                    "storing a trickplay file version",
+                    || cancel.cancelled(),
+                    || set_image_version(pool, item_id, Some(version)),
+                )
+                .await
+                .map_err(db)?;
+                info!(item = %item_id, thumbnails = set.thumbnail_count, "made trickplay tiles");
+                return Ok(1);
+            }
+            // The other running videos are stopped too, and end up here
+            Err(_) if cancel.is_cancelled() => {}
+            // Not the video's fault: nothing is recorded, so it is tried once ffmpeg is newer
+            Err(e) if e.starts_with(FFMPEG_TOO_OLD) => return Err(e),
+            // Not the video's fault either: nothing is recorded, so the next run tries again
+            Err(e) if e.starts_with(SAVE_FAILED) => {
+                warn!(item = %item_id, path = %path, error = %e, "could not make trickplay tiles");
+                failed.push(item_id);
+            }
+            Err(e) => {
+                warn!(item = %item_id, path = %path, error = %e, "could not make trickplay tiles");
+                retry_busy_until(
+                    "recording a trickplay failure",
+                    || cancel.cancelled(),
+                    || record_failure(pool, item_id, FAILURE_KIND, version),
+                )
+                .await
+                .map_err(db)?;
+                retry_busy_until(
+                    "storing a trickplay file version",
+                    || cancel.cancelled(),
+                    || set_image_version(pool, item_id, Some(version)),
+                )
+                .await
+                .map_err(db)?;
+                failed.push(item_id);
+            }
+        }
+        Ok(0)
+    }
 }
 
 #[cfg(test)]
