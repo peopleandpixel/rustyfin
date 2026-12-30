@@ -6361,6 +6361,10 @@ async fn b152_image_options_follow_jellyfin() {
         }
     };
     let all = get("").await;
+    let details = b30_details(&app, &token, id).await;
+    for field in ["ImageTags", "BackdropImageTags", "PrimaryImageAspectRatio"] {
+        assert_eq!(all[field], details[field], "{field}");
+    }
     assert_eq!(
         all["BackdropImageTags"].as_array().unwrap().len(),
         2,
