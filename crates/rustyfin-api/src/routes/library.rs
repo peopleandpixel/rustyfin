@@ -577,58 +577,44 @@ pub(crate) async fn scan_library(
         // The scheduler claims a run without sending its Started or Completed. The first request
         // that joins such a run sends them, and its Completed comes when the run ends.
         if ticket.announce() {
-            broadcast_event(
-                &state,
-                WsEvent::ScheduledTaskStarted {
-                    data: json!({
-                        "Name": format!("Library scan: {}", lib.name),
-                        "State": "Running",
-                        "ItemId": lib.id.to_string(),
-                    }),
-                },
-            )
-            .await;
-            let state = state.clone();
-            let lib = lib.clone();
-            tokio::spawn(ticket.wait_end_then(move || send_scan_completed(&state, &lib, 0)));
+            announce_scan(&state, &lib).await;
+            finish_scan(state.ws_broadcast.clone(), &lib, ticket, Ok(0));
         }
         // Otherwise this request drops its ticket here, and does not wait for the run.
         return Ok(Json(json!({ "items_scanned": 0 })));
     }
 
-    let count = run_claimed_scan(&state, &lib, &ticket).await?;
-
-    // Completed goes out once the scan has ended, which is after its probes. The registry sends it
-    // before the run's waiters wake, so a Scan all waiting on this run completes after it.
-    let state_end = state.clone();
-    let lib_end = lib.clone();
-    tokio::spawn(ticket.wait_end_then(move || send_scan_completed(&state_end, &lib_end, count)));
-    Ok(Json(json!({ "items_scanned": count })))
+    let (result, _end) = run_claimed_scan(&state, &lib, ticket).await;
+    Ok(Json(json!({ "items_scanned": result? })))
 }
 
-/// Sends the Completed event for a library scan that has ended, with its item count (0 when the
-/// scan failed). The caller sends it once the run ends, after `ticket.wait_end`.
-pub(crate) fn send_scan_completed(state: &AppState, lib: &Library, count: u32) {
-    // A send fails only when no socket is listening, which is fine.
-    let _ = state.ws_broadcast.send(WsEvent::ScheduledTaskCompleted {
-        data: json!({
-            "Name": format!("Library scan: {}", lib.name),
-            "State": "Completed",
-            "ItemId": lib.id.to_string(),
-            "ItemsScanned": count,
-        }),
-    });
-}
-
-/// Runs a library scan that the caller has claimed on `ticket` (B119 shares it with the wizard's
-/// import job): the Started event, the scan with the server's metadata keys, the cache clears and
-/// LibraryChanged. The caller sends Completed once the run ends, as the Refresh route does. Returns
-/// the scan's item count; a failed scan sends no LibraryChanged.
-pub(crate) async fn run_claimed_scan(
-    state: &AppState,
+fn finish_scan(
+    events: tokio::sync::broadcast::Sender<WsEvent>,
     lib: &Library,
-    ticket: &ScanTicket,
-) -> Result<u32, ApiError> {
+    ticket: ScanTicket,
+    result: Result<u32, String>,
+) -> tokio::task::JoinHandle<()> {
+    let mut data = json!({
+        "Name": format!("Library scan: {}", lib.name),
+        "ItemId": lib.id.to_string(),
+    });
+    match result {
+        Ok(count) => {
+            data["State"] = json!("Completed");
+            data["ItemsScanned"] = json!(count);
+        }
+        Err(error) => {
+            data["State"] = json!("Failed");
+            data["Error"] = json!(error);
+        }
+    }
+    // The registry sends the final event after probes finish and before other waiters wake.
+    tokio::spawn(ticket.wait_end_then(move || {
+        let _ = events.send(WsEvent::ScheduledTaskCompleted { data });
+    }))
+}
+
+async fn announce_scan(state: &AppState, lib: &Library) {
     // Broadcast scan started event
     broadcast_event(
         state,
@@ -641,37 +627,46 @@ pub(crate) async fn run_claimed_scan(
         },
     )
     .await;
+}
 
-    let count = rustyfin_core::scanner::scan_library_with_metadata(
+/// The caller can wait for the final event or return the scan result immediately.
+pub(crate) async fn run_claimed_scan(
+    state: &AppState,
+    lib: &Library,
+    ticket: ScanTicket,
+) -> (Result<u32, ApiError>, tokio::task::JoinHandle<()>) {
+    announce_scan(state, lib).await;
+    let result = rustyfin_core::scanner::scan_library_with_metadata(
         &state.db,
         lib,
         &state.http_client,
         &state.plugin_manager,
-        ticket,
+        &ticket,
     )
     .await
-    .map_err(|e| ApiError::Internal(e.to_string()))?;
+    .map_err(|e| e.to_string());
 
-    // Invalidate caches after scan
+    // A failed scan can still have changed items before the error.
     state.cache.library_changed(&state.image_cache);
-    broadcast_event(
-        state,
-        WsEvent::LibraryChanged {
-            data: json!({
-                "LibraryId": lib.id.to_string(),
-                "LibraryName": lib.name,
-            }),
-        },
-    )
-    .await;
-    Ok(count)
+    if result.is_ok() {
+        broadcast_event(
+            state,
+            WsEvent::LibraryChanged {
+                data: json!({
+                    "LibraryId": lib.id.to_string(),
+                    "LibraryName": lib.name,
+                }),
+            },
+        )
+        .await;
+    }
+    let end = finish_scan(state.ws_broadcast.clone(), lib, ticket, result.clone());
+    (result.map_err(ApiError::Internal), end)
 }
 
 async fn refresh_all(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let libs = rustyfin_db::repo_library::get_all_libraries(&state.db_ro).await?;
     tracing::info!("refresh_all: found {} libraries to scan", libs.len());
-
-    let plugin_manager = state.plugin_manager.clone();
 
     // Broadcast scan started event
     {
@@ -713,86 +708,11 @@ async fn refresh_all(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
             lib.id
         );
 
-        // Broadcast individual library scan started
-        broadcast_event(
-            &state,
-            WsEvent::ScheduledTaskStarted {
-                data: json!({
-                    "Name": format!("Library scan: {}", lib.name),
-                    "State": "Running",
-                    "ItemId": lib.id.to_string(),
-                }),
-            },
-        )
-        .await;
-
-        let result = rustyfin_core::scanner::scan_library_with_metadata(
-            &state.db,
-            lib,
-            &state.http_client,
-            &plugin_manager,
-            &ticket,
-        )
-        .await;
-        // Caches are cleared after each library's scan, before its LibraryChanged, as scan_library does.
-        state.cache.library_changed(&state.image_cache);
+        let (result, end) = run_claimed_scan(&state, lib, ticket).await;
+        ends.push(end);
         match result {
-            Ok(count) => {
-                tracing::info!(
-                    "refresh_all: library '{}' scanned, {} items",
-                    lib.name,
-                    count
-                );
-                total += count;
-
-                broadcast_event(
-                    &state,
-                    WsEvent::LibraryChanged {
-                        data: json!({
-                            "LibraryId": lib.id.to_string(),
-                            "LibraryName": lib.name,
-                        }),
-                    },
-                )
-                .await;
-
-                // Completed goes out once this library's scan has ended, after its probes. The registry
-                // sends it before the run's waiters wake, so the overall Completed comes after it.
-                let ws_broadcast = state.ws_broadcast.clone();
-                let lib_name = lib.name.clone();
-                let lib_id = lib.id;
-                let scanned_count = count;
-                ends.push(tokio::spawn(ticket.wait_end_then(move || {
-                    let _ = ws_broadcast.send(WsEvent::ScheduledTaskCompleted {
-                        data: json!({
-                            "Name": format!("Library scan: {}", lib_name),
-                            "State": "Completed",
-                            "ItemId": lib_id.to_string(),
-                            "ItemsScanned": scanned_count,
-                        }),
-                    });
-                })));
-            }
-            Err(e) => {
-                tracing::error!("failed to scan library '{}': {}", lib.name, e);
-                // Failed goes out once this library's run has ended, as Completed does above.
-                // The registry sends it before the run's waiters wake, so the overall Completed
-                // comes after it.
-                let ws_broadcast = state.ws_broadcast.clone();
-                let lib_name = lib.name.clone();
-                let lib_id = lib.id;
-                let error_msg = e.to_string();
-                ends.push(tokio::spawn(ticket.wait_end_then(move || {
-                    let _ = ws_broadcast.send(WsEvent::ScheduledTaskCompleted {
-                        data: json!({
-                            "Name": format!("Library scan: {}", lib_name),
-                            "State": "Failed",
-                            "ItemId": lib_id.to_string(),
-                            "Error": error_msg,
-                        }),
-                    });
-                })));
-            }
+            Ok(count) => total += count,
+            Err(e) => tracing::error!("failed to scan library '{}': {}", lib.name, e),
         }
     }
 
@@ -1254,6 +1174,34 @@ async fn browse_directories(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_scan_sends_one_final_event_after_probes() {
+        let lib = Library {
+            id: Uuid::new_v4(),
+            name: "Movies".into(),
+            content_type: rustyfin_model::library::LibraryContentType::Movies,
+            paths: vec![],
+        };
+        let scans = rustyfin_core::scan_progress::ScanRegistry::new();
+        let ticket = scans.queue(lib.id);
+        assert!(ticket.claim_announced());
+        let probe = ticket.clone();
+        let (events, mut rx) = tokio::sync::broadcast::channel(4);
+        let end = finish_scan(events, &lib, ticket, Err("scan failed".into()));
+        tokio::task::yield_now().await;
+        assert!(rx.is_empty());
+        drop(probe);
+        end.await.unwrap();
+        let WsEvent::ScheduledTaskCompleted { data } = rx.try_recv().unwrap() else {
+            panic!("expected a final scan event");
+        };
+        assert_eq!(data["ItemId"], lib.id.to_string());
+        assert_eq!(data["State"], "Failed");
+        assert_eq!(data["Error"], "scan failed");
+        assert!(data.get("ItemsScanned").is_none());
+        assert!(rx.is_empty());
+    }
 
     #[test]
     fn r3admin_folders_match_with_or_without_a_trailing_slash() {
